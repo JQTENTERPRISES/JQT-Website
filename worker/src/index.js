@@ -41,11 +41,11 @@ export default {
     } catch { return json(400, { ok: false, error: 'json' }); }
     if (!body || typeof body !== 'object' || Array.isArray(body)) return json(400, { ok: false, error: 'json' });
 
-    // Bots: a filled honeypot, a form "filled" in under two seconds, or no fill
-    // time at all (the real form always sends one) gets the same answer a person
-    // gets, so there is nothing to learn from probing it.
-    const elapsed = Number(body.elapsed);
-    if (body.website || !Number.isFinite(elapsed) || elapsed < 2000) return json(200, { ok: true });
+    // Reject filtered requests without implying the inbox accepted them.
+    // The browser holds early submissions until the minimum age is reached.
+    if (body.website || !Number.isFinite(body.elapsed) || body.elapsed < 2000) {
+      return json(400, { ok: false, error: 'invalid' });
+    }
 
     const v = validate(body);
     if (v.errors) return json(422, { ok: false, error: 'invalid', fields: v.errors });

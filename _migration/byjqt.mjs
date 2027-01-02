@@ -84,9 +84,9 @@ const stub = lead.replace("import { EmailMessage } from 'cloudflare:email';", `
 `);
 const {default: worker, events, timers} = await import('data:text/javascript;base64,'+Buffer.from(stub).toString('base64'));
 let count = 0;
-async function test(type, mode, expected, origin=target) {
+async function test(type, mode, expected, origin=target, overrides={}) {
   const payload = {type,elapsed:5000,name:'Test User',company:'Test Hotel',
-    email:'test@example.invalid',role:'Owner',rooms:'Under 50',message:'Testing'};
+    email:'test@example.invalid',role:'Owner',rooms:'Under 50',message:'Testing',...overrides};
   const request = new Request(target+'/api/lead',{method:'POST',
     headers:{origin,'content-type':'application/json'},body:JSON.stringify(payload)});
   events.length = 0;
@@ -130,6 +130,11 @@ for (const type of forms) {
   await test(type,'accepted',200);
   await test(type,'stall',503);
   await test(type,'accepted',200);
+  for (const elapsed of [0, 1999, undefined, null, '2000']) {
+    await test(type,'filtered',400,target,{elapsed});
+  }
+  await test(type,'filtered',400,target,{website:'filled'});
+  await test(type,'accepted',200,target,{elapsed:2000});
   await test(type,'limited',429);
   await test(type,'wrong',403,original);
   await test(type,'wrong',403,'https://byjqt.com.example.invalid');

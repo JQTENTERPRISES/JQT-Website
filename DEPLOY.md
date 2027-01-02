@@ -66,8 +66,8 @@ that breaks the page.
   of work rather than a settings change.
 - `'unsafe-inline'` on **style-src** is forced by the inline `<style>` block in
   every page. Both pages are deliberately self contained.
-- `form-action 'self'` rather than `'none'`: there are no forms today, and `'self'`
-  means adding one later does not silently break.
+- `form-action 'self'` allows same-origin form targets. The three forms use
+  `fetch` to post to `/api/lead` under `connect-src 'self'`.
 - `img-src` needs `data:` for the inline SVG favicon.
 - `frame-ancestors 'none'` is the clause that does actual work here. It stops the
   site being embedded inside somebody else's page, which is how a brand gets used
@@ -88,10 +88,9 @@ the hostname condition does not match.
 
 ### Honest scope
 
-This is a static site with no forms, no cookies and no login, so the genuinely
-exploitable surface is small. Two of these headers do real work, `frame-ancestors`
-and HSTS. The rest is grade. That is not a reason to skip it, because the grade is
-the part a prospect sees, but it is a reason not to treat it as an emergency.
+Static pages include three public forms. The Worker checks origin, request
+size, rate limits, the honeypot, elapsed time and required fields. Browser
+headers complement these checks.
 
 ---
 
@@ -128,7 +127,10 @@ own pages. Do not run legacy schema setup. No additional token is needed.
 For a validated human submission the Worker sends one message to the
 restricted NOTIFY destination with the prospect as Reply-To. It returns
 200 after the mail binding accepts the message. Acceptance cannot confirm
-inbox delivery. The existing bot filters and rate limit still apply.
+inbox delivery. The browser holds early submissions with the button disabled until two
+seconds have elapsed since form initialization. A filled honeypot or missing,
+invalid or short elapsed time returns 400 without sending or showing success.
+The per-IP rate limit still applies.
 
 - Rejected send or missing binding returns 503 and logs lead_delivery_failed.
 - No acceptance within eight seconds returns 503 and logs lead_delivery_timeout.
