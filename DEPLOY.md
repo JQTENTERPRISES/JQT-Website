@@ -117,30 +117,37 @@ homepage form (`/#contact`). A Cloudflare Worker on the route
 `jqtenterprises.com/api/*` answers them. Every other path still goes to GitHub
 Pages untouched.
 
-What it does, in order: validates, drops bots quietly (honeypot, under two
-seconds to fill, six a minute per IP), answers the visitor at once, then writes
-People / Companies / Deals in Attio and emails the lead to
-`jqtenterprisesllc@gmail.com` with Reply-To set to the prospect. The email goes
-out whether or not Attio succeeded, and says which. If both fail, the
-submission is written to the Worker log as the last copy.
+### Email-only release and recovery
 
-Attio rules: a person matches on email, a property matches on its NAME (never
-the email domain, a chain shares one), and a repeat from the same person,
-property and line updates the open Deal instead of making a new one. A
-walkthrough request moves New or Qualified to Walkthrough and never moves a
-later stage back. Schema: `node worker/attio-schema.mjs` (safe to re-run).
+This describes the proposed Worker. Check which revision is deployed first.
+Keep the existing site's Worker and public notices paired. If separately
+approved to switch that Worker, update both original privacy notices for
+inbox-only delivery at the same time. The byjqt.com build does this for its
+own pages. Do not run legacy schema setup. No additional token is needed.
 
-Deploy from `worker/`:
+For a validated human submission the Worker sends one message to the
+restricted NOTIFY destination with the prospect as Reply-To. It returns
+200 after the mail binding accepts the message. Acceptance cannot confirm
+inbox delivery. The existing bot filters and rate limit still apply.
 
-    npx wrangler login                  # once, OAuth in the browser
-    npx wrangler secret put ATTIO_TOKEN # paste the Attio key; never in git
-    npx wrangler deploy
+- Rejected send or missing binding returns 503 and logs lead_delivery_failed.
+- No acceptance within eight seconds returns 503 and logs lead_delivery_timeout.
+  A late delivery may still arrive. Check for duplicates before following up.
+- The existing forms offer retry or direct email on failure. No automatic
+  resends, persistent queue, owner alerts or recoverable log copy exist.
+- Check the deployed revision, error codes, sender domain, verified
+  destination, NOTIFY binding, routing status, spam folder and quotas.
+  Never paste personal data into diagnostics. Obtain permission before a
+  synthetic test. Confirm actual inbox receipt before opening traffic.
+- If delivery remains unhealthy, hold activation or use the approved rollback
+  for the affected hostname. Preserve original mail routing and inbox history.
 
-Logs: `npx wrangler tail jqt-lead`.
+For a separately authorized original-site deployment use Wrangler from
+`worker/`. For byjqt.com follow `_migration/README.md` instead.
 
 Attribution: `script.js` keeps a first touch per browser for 30 days (UTM tags,
 landing page, referring host, time). A new UTM-tagged link starts a new touch.
-It is sent with the form and lands on the Deal. Tag every link we send out:
+It is sent with the form and appears in the notification email. Tag every link we send out:
 
 | Channel | Example |
 |---|---|

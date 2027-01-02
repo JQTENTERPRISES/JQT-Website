@@ -1,33 +1,21 @@
-// jqt-lead: the server side of the website's three forms.
-//
-// Served on jqtenterprises.com/api/* in front of GitHub Pages, so the forms
-// post to their own origin and there is no CORS to configure. One job per
-// submission, in this order:
-//
-//   1. validate (and quietly drop bots: honeypot, fill time, rate limit)
-//   2. wait for Attio to save the full submission or email to accept it
-//   3. return a retryable failure when neither channel accepts it.
-//
-// Secrets: ATTIO_TOKEN only, set with `wrangler secret put`. Never in git.
-
+// Three website forms. Accept validated submissions only after Cloudflare
+// accepts the message for the verified inbox. No external account needed.
 import { EmailMessage } from 'cloudflare:email';
 
 const ROLES = ['Owner', 'General Manager', 'Operations', 'Housekeeping leadership', 'Other'];
 const ROOMS = ['Under 50', '50 to 99', '100 to 150', '151 to 250', '250+'];
 const TYPES = {
-  kept_demo:        { line: 'Kept',        entry: 'Rowan gate',          label: 'Rowan gate' },
-  kept_walkthrough: { line: 'Kept',        entry: 'Walkthrough request', label: 'Walkthrough request' },
-  jqt_project:      { line: 'JQT Project', entry: 'JQT form',            label: 'JQT project' },
+  kept_demo:        { line: 'Kept',        label: 'Rowan gate' },
+  kept_walkthrough: { line: 'Kept',        label: 'Walkthrough request' },
+  jqt_project:      { line: 'JQT Project', label: 'JQT project' },
 };
-const OPEN_STAGES_THAT_ADVANCE = ['New', 'Qualified'];
-const CLOSED = ['Won', 'Lost'];
 
 const json = (status, body) => new Response(JSON.stringify(body), {
   status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' },
 });
 
 export default {
-  async fetch(req, env, ctx) {
+  async fetch(req, env) {
     const url = new URL(req.url);
     if (url.pathname !== '/api/lead') return json(404, { ok: false, error: 'not_found' });
     if (req.method !== 'POST') return new Response(null, { status: 405, headers: { allow: 'POST' } });
@@ -62,7 +50,7 @@ export default {
     const v = validate(body);
     if (v.errors) return json(422, { ok: false, error: 'invalid', fields: v.errors });
 
-    if (!await handle(v.lead, env, ctx)) {
+    if (!await handle(v.lead, env)) {
       return json(503, { ok: false, error: 'delivery' });
     }
     return json(200, { ok: true });
@@ -108,149 +96,24 @@ function validate(b) {
 
 // ---------------------------------------------------------------- handling
 
-async function handle(lead, env, ctx) {
-  let crm;
-  try { crm = await toAttio(lead, env); }
-  catch {
-    console.error('lead_attio_failed');
-    crm = { ok: false };
-  }
+const EMAIL_DEADLINE_MS = 8000;
 
-  const email = notify(lead, crm, env).then(() => true, () => {
-    console.error(crm.ok ? 'lead_notification_failed' : 'lead_delivery_failed');
+async function handle(lead, env) {
+  let timer;
+  try {
+    const deadline = new Promise(resolve => {
+      timer = setTimeout(() => resolve(false), EMAIL_DEADLINE_MS);
+    });
+    // A timeout cannot recall a message already in transit. Never auto-resend.
+    const accepted = await Promise.race([notify(lead, env).then(() => true), deadline]);
+    if (!accepted) console.error('lead_delivery_timeout');
+    return accepted;
+  } catch {
+    console.error('lead_delivery_failed');
     return false;
-  });
-  if (!crm.ok) return await email;
-  // The full note is already saved. Notification can finish after the response.
-  ctx.waitUntil(email);
-  return true;
-}
-
-// ---------------------------------------------------------------- Attio
-
-async function toAttio(lead, env) {
-  const t = TYPES[lead.type];
-  const api = async (method, path, data) => {
-    const r = await fetch(`https://api.attio.com/v2${path}`, {
-      method,
-      headers: { authorization: `Bearer ${env.ATTIO_TOKEN}`, 'content-type': 'application/json' },
-      body: data === undefined ? undefined : JSON.stringify({ data }),
-    });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(`${method} ${path.split('?')[0]} ${r.status} ${j.message || ''}`);
-    return j.data;
-  };
-  const query = async (obj, body) => {
-    const r = await fetch(`https://api.attio.com/v2/objects/${obj}/records/query`, {
-      method: 'POST',
-      headers: { authorization: `Bearer ${env.ATTIO_TOKEN}`, 'content-type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(`query ${obj} ${r.status} ${j.message || ''}`);
-    return j.data;
-  };
-  const first = (rec, slug) => (rec.values[slug] || [])[0];
-  const title = (rec, slug) => { const x = first(rec, slug); return x && (x.option?.title || x.status?.title || x.value); };
-
-  // Person, matched on email. Nobody proves they own the email they type, so a
-  // match is never overwritten: an existing person keeps their name and role,
-  // and what this submission claims goes in the note for a human to apply.
-  const [given, ...rest] = lead.name.split(' ');
-  const nameVal = [{ first_name: given, last_name: rest.join(' '), full_name: lead.name }];
-  let person = (await query('people', { filter: { email_addresses: lead.email }, limit: 1 }))[0];
-  const known = !!person;
-  if (!person) {
-    person = await api('POST', '/objects/people/records', {
-      values: { email_addresses: [lead.email], name: nameVal, jqt_role: lead.role },
-    });
-  } else {
-    const fill = {};
-    if (!first(person, 'name')) fill.name = nameVal;
-    if (!first(person, 'jqt_role')) fill.jqt_role = lead.role;
-    if (Object.keys(fill).length) await api('PATCH', `/objects/people/records/${person.id.record_id}`, { values: fill });
+  } finally {
+    clearTimeout(timer);
   }
-  const pid = person.id.record_id;
-
-  // Company / property, matched on its NAME. The email domain is kept as a
-  // note to self and never used to match: one chain domain covers many hotels.
-  const norm = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-  const candidates = await query('companies', { filter: { name: { $contains: lead.company.split(' ').sort((a, b) => b.length - a.length)[0] } }, limit: 50 });
-  let company = candidates.find(c => norm(title(c, 'name') || '') === norm(lead.company));
-  const domain = lead.email.split('@')[1];
-  if (!company) {
-    company = await api('POST', '/objects/companies/records', {
-      values: { name: lead.company, email_domain: domain, ...(lead.rooms ? { rooms: lead.rooms } : {}) },
-    });
-  } else if (lead.rooms && !title(company, 'rooms')) {
-    // Fill an empty rooms value only. An existing one is never changed from the
-    // public form; a different claim shows up in the note instead.
-    await api('PATCH', `/objects/companies/records/${company.id.record_id}`, { values: { rooms: lead.rooms } });
-  }
-  const cid = company.id.record_id;
-
-  // Employer link, only when the person has none yet.
-  if (!first(person, 'company')) {
-    await api('PATCH', `/objects/people/records/${pid}`, { values: { company: [{ target_object: 'companies', target_record_id: cid }] } });
-  }
-
-  // An open deal for this person, this property and this line?
-  const deals = await query('deals', {
-    filter: { associated_company: { target_object: 'companies', target_record_id: cid } }, limit: 50,
-  });
-  const open = deals.find(d =>
-    title(d, 'line') === t.line &&
-    !CLOSED.includes(title(d, 'stage')) &&
-    (d.values.associated_people || []).some(p => p.target_record_id === pid));
-
-  const walk = lead.type === 'kept_walkthrough';
-  let deal, action;
-  if (open) {
-    deal = open;
-    const values = {};
-    // The stage of an existing deal is a human decision. The request is stamped
-    // and noted, and the notification says so, but the form never moves it.
-    if (walk) values.walkthrough_requested_at = lead.at;
-    if (Object.keys(values).length) await api('PATCH', `/objects/deals/records/${open.id.record_id}`, { values });
-    action = walk && OPEN_STAGES_THAT_ADVANCE.includes(title(open, 'stage'))
-      ? 'Walkthrough requested on an open deal: check it is really them, then move the stage'
-      : 'Updated existing open deal';
-  } else {
-    const owner = await ownerId(api, env);
-    const attr = Object.fromEntries(Object.entries(lead.attr).filter(([, v]) => v));
-    deal = await api('POST', '/objects/deals/records', {
-      values: {
-        name: `${lead.company} · ${t.line}`,
-        stage: walk ? 'Walkthrough' : 'New',
-        owner: [{ referenced_actor_type: 'workspace-member', referenced_actor_id: owner }],
-        line: t.line,
-        entry_point: t.entry,
-        associated_company: [{ target_object: 'companies', target_record_id: cid }],
-        associated_people: [{ target_object: 'people', target_record_id: pid }],
-        ...(walk ? { walkthrough_requested_at: lead.at } : {}),
-        ...attr,
-      },
-    });
-    action = walk ? 'Created deal at Walkthrough' : 'Created deal';
-  }
-
-  const note = await api('POST', '/notes', {
-    parent_object: 'deals', parent_record_id: deal.id.record_id,
-    title: `${t.label} · ${lead.name}`, format: 'plaintext', content: noteBody(lead),
-  });
-
-  if (!note?.id?.note_id) throw new Error('Unconfirmed note');
-  if (known) action += ' (existing contact: name, role and rooms were not changed)';
-  return { ok: true, action, url: deal.web_url || '' };
-}
-
-let OWNER;
-async function ownerId(api, env) {
-  if (OWNER) return OWNER;
-  const members = await api('GET', '/workspace_members');
-  const m = members.find(x => env.OWNER_EMAIL && x.email_address === env.OWNER_EMAIL) || members.find(x => x.access_level === 'admin') || members[0];
-  OWNER = m.id.workspace_member_id;
-  return OWNER;
 }
 
 function noteBody(l) {
@@ -266,7 +129,7 @@ function noteBody(l) {
 
 // ---------------------------------------------------------------- email
 
-async function notify(lead, crm, env) {
+async function notify(lead, env) {
   const t = TYPES[lead.type];
   const subject = `${t.line === 'Kept' ? 'Kept' : 'JQT'} lead: ${t.label}, ${lead.company} (${lead.name})`;
   const a = lead.attr;
@@ -276,8 +139,6 @@ async function notify(lead, crm, env) {
     'Attribution',
     `  source ${a.utm_source || '-'} / medium ${a.utm_medium || '-'} / campaign ${a.utm_campaign || '-'} / content ${a.utm_content || '-'}`,
     `  landing ${a.landing_page || '-'}, referrer ${a.referrer || 'direct'}, first seen ${a.first_seen || '-'}`,
-    '',
-    crm.ok ? `Attio: ${crm.action}${crm.url ? `\n${crm.url}` : ''}` : 'Attio did not confirm the full submission. Check for partial records before entering it.',
     '',
     'Reply to this email to answer them directly.',
   ].join('\n');

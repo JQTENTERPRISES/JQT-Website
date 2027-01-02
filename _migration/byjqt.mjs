@@ -27,11 +27,13 @@ for (const file of [...pages.map(p => p+'index.html'), 'robots.txt','sitemap.xml
   const src = read(file).toString();
   let expected = src;
   if (file === 'privacy/index.html') {
-    expected = src.replace('What jqtenterprises.com collects', 'What byjqt.com collects');
+    expected = src.replace('What jqtenterprises.com collects', 'What byjqt.com collects')
+      .replace('It goes to our inbox and to Attio, our CRM.', 'It goes to our inbox.');
   }
   if (file === 'kept/privacy/index.html') {
     expected = src.replace('<p>jqtenterprises.com, including its forms', '<p>byjqt.com, including its forms')
-      .replace('>jqtenterprises.com/privacy</a>', '>byjqt.com/privacy</a>');
+      .replace('>jqtenterprises.com/privacy</a>', '>byjqt.com/privacy</a>')
+      .replace(/^ *<tr><td>Attio<\/td>.*<\/tr>\n/m, '');
   }
   const out = expected.replaceAll(original+'/',target+'/');
   assert.equal(out.replaceAll(target+'/',original+'/'),expected);
@@ -62,54 +64,77 @@ files.set('wrangler.toml',[
   'name = "byjqt-web"', 'main = "lead.js"', date,
   'workers_dev = false','preview_urls = false','routes = []',
   '[assets]','directory = "./public"','run_worker_first = ["/api/*"]',
-  '[secrets]','required = ["ATTIO_TOKEN"]',bindings
+  bindings
 ].join('\n'));
 
-// Run the real request and delivery logic offline. Substitute both external services.
-const prefix = lead.split('async function toAttio(')[0];
-assert(prefix.length < lead.length);
-const stub = prefix.replace("import { EmailMessage } from 'cloudflare:email';",'')
-  + `
-const console = {error: (...args) => events.push(args)};
-export const events = [];
-async function toAttio(data,env) {
-  env.calls.push(data.type);
-  if (!env.crm) throw Error(data.email);
-  return {ok:true};
+// Run the real handler and MIME builder. Replace only platform bindings and time.
+for (const [path, value] of files) {
+  if (typeof value === 'string' || path.endsWith('.js')) {
+    assert.doesNotMatch(value.toString(), /\battio\b|attio_token|\bcrm\b/i, path);
+  }
 }
-async function notify(data,crm,env) {
-  env.calls.push('email');
-  if (!env.mail) throw Error(data.email);
-}`;
-const {default: worker, events} = await import('data:text/javascript;base64,'+Buffer.from(stub).toString('base64'));
-const test = async (origin,type,expected,limited=false,crm=true,mail=true) => {
+const stub = lead.replace("import { EmailMessage } from 'cloudflare:email';", `
+  export const events = [], timers = new Map();
+  const console = { error: (...args) => events.push(args) };
+  const setTimeout = (fn, ms) => { timers.set(fn, ms); return fn; };
+  const clearTimeout = fn => timers.delete(fn);
+  class EmailMessage {
+    constructor(from, to, raw) { Object.assign(this, {from, to, raw}); }
+  }
+`);
+const {default: worker, events, timers} = await import('data:text/javascript;base64,'+Buffer.from(stub).toString('base64'));
+let count = 0;
+async function test(type, mode, expected, origin=target) {
   const payload = {type,elapsed:5000,name:'Test User',company:'Test Hotel',
     email:'test@example.invalid',role:'Owner',rooms:'Under 50',message:'Testing'};
   const request = new Request(target+'/api/lead',{method:'POST',
     headers:{origin,'content-type':'application/json'},body:JSON.stringify(payload)});
-  const pending = [], calls = [];
   events.length = 0;
-  const response = await worker.fetch(request,{SITE_ORIGIN:target,crm,mail,calls,
-    LIMITER:{limit:async()=>({success:!limited})}},{waitUntil:p=>pending.push(p)});
+  const calls = [];
+  let finish;
+  const env = {
+    SITE_ORIGIN:target, FROM_ADDR:'from@example.invalid', NOTIFY_TO:'to@example.invalid',
+    LIMITER:{limit:async()=>({success:mode!=='limited'})},
+    NOTIFY:{async send(message) {
+      calls.push(message);
+      if (mode==='failed') throw Error(payload.email);
+      if (mode==='stall') return new Promise(resolve => { finish = resolve; });
+    }}
+  };
+  const result = worker.fetch(request,env);
+  if (mode==='stall') {
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.deepEqual([...timers.values()],[8000]);
+    for (const fire of timers.keys()) fire();
+  }
+  const response = await result;
   assert.equal(response.status,expected);
-  await Promise.all(pending);
   assert.equal((await response.json()).ok,expected===200);
-  assert.deepEqual(calls,[200,503].includes(expected)?[type,'email']:[]);
-  const errors = [];
-  if (!crm) errors.push(['lead_attio_failed']);
-  if (!mail) errors.push([crm?'lead_notification_failed':'lead_delivery_failed']);
-  assert.deepEqual(events,errors);
-};
-for (const type of forms) {
-  await test(target,type,200);
-  await test(target,type,200,false,true,false);
-  await test(target,type,200,false,false,true);
-  await test(target,type,503,false,false,false);
-  await test(original,type,403);
-  await test('https://byjqt.com.example.invalid',type,403);
-  await test(target,type,429,true);
+  assert.equal(timers.size,0);
+  assert.equal(calls.length,[200,503].includes(expected)?1:0);
+  if (calls.length) {
+    assert.equal(calls[0].to,env.NOTIFY_TO);
+    assert(calls[0].raw.includes('Reply-To: '+payload.email));
+    const body = Buffer.from(calls[0].raw.split('\r\n\r\n')[1],'base64').toString();
+    assert(body.includes(payload.company) && body.includes(payload.message));
+    assert.doesNotMatch(body,/attio|\bcrm\b/i);
+  }
+  if (mode==='stall') finish();
+  assert.deepEqual(events, expected===503 ?
+    [[mode==='stall'?'lead_delivery_timeout':'lead_delivery_failed']] : []);
+  count++;
 }
-console.log(pages.length+' original pages, '+assets.length+' unchanged assets, 21 form checks passed');
+for (const type of forms) {
+  await test(type,'accepted',200);
+  await test(type,'failed',503);
+  await test(type,'accepted',200);
+  await test(type,'stall',503);
+  await test(type,'accepted',200);
+  await test(type,'limited',429);
+  await test(type,'wrong',403,original);
+  await test(type,'wrong',403,'https://byjqt.com.example.invalid');
+}
+console.log(pages.length+' pages, '+assets.length+' assets, '+count+' form checks passed');
 const output = process.argv[2];
 if (output) {
   mkdirSync(output,{recursive:false});
