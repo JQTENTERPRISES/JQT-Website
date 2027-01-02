@@ -25,11 +25,19 @@ for (const file of assets) {
 const forms = [];
 for (const file of [...pages.map(p => p+'index.html'), 'robots.txt','sitemap.xml']) {
   const src = read(file).toString();
-  const out = src.replaceAll(original+'/',target+'/');
-  assert.equal(out.replaceAll(target+'/',original+'/'),src);
+  let expected = src;
+  if (file === 'privacy/index.html') {
+    expected = src.replace('What jqtenterprises.com collects', 'What byjqt.com collects');
+  }
+  if (file === 'kept/privacy/index.html') {
+    expected = src.replace('<p>jqtenterprises.com, including its forms', '<p>byjqt.com, including its forms')
+      .replace('>jqtenterprises.com/privacy</a>', '>byjqt.com/privacy</a>');
+  }
+  const out = expected.replaceAll(original+'/',target+'/');
+  assert.equal(out.replaceAll(target+'/',original+'/'),expected);
   if (file.endsWith('.html')) {
     assert(src.includes('</head>'),file);
-    assert.equal(out.slice(out.indexOf('</head>')),src.slice(src.indexOf('</head>')),file);
+    assert.equal(out.slice(out.indexOf('</head>')),expected.slice(expected.indexOf('</head>')),file);
     forms.push(...Array.from(out.matchAll(/data-lead="([^"]+)"/g), m => m[1]));
     for (const [,link] of out.matchAll(/(?:href|src|poster)="([^"]+)"/g)) {
       const url = new URL(link, target+'/'+file);
@@ -57,30 +65,51 @@ files.set('wrangler.toml',[
   '[secrets]','required = ["ATTIO_TOKEN"]',bindings
 ].join('\n'));
 
-// Exercise the existing handler with a local sink instead of CRM and mail.
-const prefix = lead.split('async function handle(')[0];
+// Run the real request and delivery logic offline. Substitute both external services.
+const prefix = lead.split('async function toAttio(')[0];
 assert(prefix.length < lead.length);
 const stub = prefix.replace("import { EmailMessage } from 'cloudflare:email';",'')
-  + '\nasync function handle(data){return data.type}';
-const {default: worker} = await import('data:text/javascript;base64,'+Buffer.from(stub).toString('base64'));
-const test = async (origin,type,expected,limited=false) => {
+  + `
+const console = {error: (...args) => events.push(args)};
+export const events = [];
+async function toAttio(data,env) {
+  env.calls.push(data.type);
+  if (!env.crm) throw Error(data.email);
+  return {ok:true};
+}
+async function notify(data,crm,env) {
+  env.calls.push('email');
+  if (!env.mail) throw Error(data.email);
+}`;
+const {default: worker, events} = await import('data:text/javascript;base64,'+Buffer.from(stub).toString('base64'));
+const test = async (origin,type,expected,limited=false,crm=true,mail=true) => {
   const payload = {type,elapsed:5000,name:'Test User',company:'Test Hotel',
     email:'test@example.invalid',role:'Owner',rooms:'Under 50',message:'Testing'};
   const request = new Request(target+'/api/lead',{method:'POST',
     headers:{origin,'content-type':'application/json'},body:JSON.stringify(payload)});
-  const pending = [];
-  const response = await worker.fetch(request,{SITE_ORIGIN:target,
+  const pending = [], calls = [];
+  events.length = 0;
+  const response = await worker.fetch(request,{SITE_ORIGIN:target,crm,mail,calls,
     LIMITER:{limit:async()=>({success:!limited})}},{waitUntil:p=>pending.push(p)});
   assert.equal(response.status,expected);
-  assert.deepEqual(await Promise.all(pending),expected===200?[type]:[]);
+  await Promise.all(pending);
+  assert.equal((await response.json()).ok,expected===200);
+  assert.deepEqual(calls,[200,503].includes(expected)?[type,'email']:[]);
+  const errors = [];
+  if (!crm) errors.push(['lead_attio_failed']);
+  if (!mail) errors.push([crm?'lead_notification_failed':'lead_delivery_failed']);
+  assert.deepEqual(events,errors);
 };
 for (const type of forms) {
   await test(target,type,200);
+  await test(target,type,200,false,true,false);
+  await test(target,type,200,false,false,true);
+  await test(target,type,503,false,false,false);
   await test(original,type,403);
   await test('https://byjqt.com.example.invalid',type,403);
   await test(target,type,429,true);
 }
-console.log(pages.length+' original pages, '+assets.length+' unchanged assets, 12 form checks passed');
+console.log(pages.length+' original pages, '+assets.length+' unchanged assets, 21 form checks passed');
 const output = process.argv[2];
 if (output) {
   mkdirSync(output,{recursive:false});
