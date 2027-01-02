@@ -322,7 +322,7 @@ window.JQTHero = (function(){
 
 /* ATTRIBUTION
    First touch within 30 days, kept in this browser only and sent with a lead
-   form so Attio knows which link produced the lead. A link carrying UTM tags
+   form so the inbox shows which link produced the lead. A link carrying UTM tags
    starts a new touch. Nothing here leaves the device until a form is sent. */
 (function(){
   try{

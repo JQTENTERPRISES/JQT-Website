@@ -11,7 +11,7 @@
 
   Array.prototype.forEach.call(document.querySelectorAll('form[data-lead]'),function(form){
     var wrap=form.closest('.lead-wrap')||form.parentNode;
-    var t0=Date.now(), busy=false;
+    var t0=performance.now(), busy=false;
     var btn=form.querySelector('button[type=submit]');
     var status=form.querySelector('.lead-status');
     var who=load(WHO);
@@ -81,7 +81,7 @@
       if(status){status.className='lead-status bad';status.innerHTML=text}
     }
 
-    form.addEventListener('submit',function(ev){
+    form.addEventListener('submit',async function(ev){
       ev.preventDefault();
       if(busy)return;
       clearErrors();
@@ -91,12 +91,20 @@
       var data={
         type:form.getAttribute('data-lead'),
         name:val('name'),email:val('email'),company:val('company'),role:val('role'),rooms:val('rooms'),
-        message:val('message'),website:val('website'),elapsed:Date.now()-t0,
+        message:val('message'),website:val('website'),elapsed:Math.floor(performance.now()-t0),
         attr:load(ATTR)||{},page:location.pathname
       };
       var next=form.getAttribute('data-next');
       var fallback=' Or write to <a href="mailto:hello@jqtenterprises.com">hello@jqtenterprises.com</a>.'+
         (next?' <a href="'+next+'">Open The Rowan anyway</a>.':'');
+      // Keep the submitted values and the double-submit lock while a prefilled
+      // form waits out the Worker's minimum age. Measure actual elapsed time.
+      while(data.elapsed<2000){
+        if(status)status.textContent='Sending…';
+        await new Promise(function(resolve){setTimeout(resolve,2000-data.elapsed)});
+        data.elapsed=Math.floor(performance.now()-t0);
+      }
+      if(status)status.textContent='';
       fetch('/api/lead',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(data)})
         .then(function(r){return r.json().catch(function(){return{}}).then(function(j){return{status:r.status,j:j}})})
         .then(function(res){

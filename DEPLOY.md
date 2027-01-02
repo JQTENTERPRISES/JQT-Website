@@ -66,8 +66,8 @@ that breaks the page.
   of work rather than a settings change.
 - `'unsafe-inline'` on **style-src** is forced by the inline `<style>` block in
   every page. Both pages are deliberately self contained.
-- `form-action 'self'` rather than `'none'`: there are no forms today, and `'self'`
-  means adding one later does not silently break.
+- `form-action 'self'` allows same-origin form targets. The three forms use
+  `fetch` to post to `/api/lead` under `connect-src 'self'`.
 - `img-src` needs `data:` for the inline SVG favicon.
 - `frame-ancestors 'none'` is the clause that does actual work here. It stops the
   site being embedded inside somebody else's page, which is how a brand gets used
@@ -88,10 +88,9 @@ the hostname condition does not match.
 
 ### Honest scope
 
-This is a static site with no forms, no cookies and no login, so the genuinely
-exploitable surface is small. Two of these headers do real work, `frame-ancestors`
-and HSTS. The rest is grade. That is not a reason to skip it, because the grade is
-the part a prospect sees, but it is a reason not to treat it as an emergency.
+Static pages include three public forms. The Worker checks origin, request
+size, rate limits, the honeypot, elapsed time and required fields. Browser
+headers complement these checks.
 
 ---
 
@@ -117,30 +116,40 @@ homepage form (`/#contact`). A Cloudflare Worker on the route
 `jqtenterprises.com/api/*` answers them. Every other path still goes to GitHub
 Pages untouched.
 
-What it does, in order: validates, drops bots quietly (honeypot, under two
-seconds to fill, six a minute per IP), answers the visitor at once, then writes
-People / Companies / Deals in Attio and emails the lead to
-`jqtenterprisesllc@gmail.com` with Reply-To set to the prospect. The email goes
-out whether or not Attio succeeded, and says which. If both fail, the
-submission is written to the Worker log as the last copy.
+### Email-only release and recovery
 
-Attio rules: a person matches on email, a property matches on its NAME (never
-the email domain, a chain shares one), and a repeat from the same person,
-property and line updates the open Deal instead of making a new one. A
-walkthrough request moves New or Qualified to Walkthrough and never moves a
-later stage back. Schema: `node worker/attio-schema.mjs` (safe to re-run).
+This describes the proposed Worker. Check which revision is deployed first.
+Keep the existing site's Worker and public notices paired. If separately
+approved to switch that Worker, update both original privacy notices for
+inbox-only delivery at the same time. The byjqt.com build does this for its
+own pages. Do not run legacy schema setup. No additional token is needed.
 
-Deploy from `worker/`:
+For a validated human submission the Worker sends one message to the
+restricted NOTIFY destination with the prospect as Reply-To. It returns
+200 after the mail binding accepts the message. Acceptance cannot confirm
+inbox delivery. The browser holds early submissions with the button disabled until two
+seconds have elapsed since form initialization. A filled honeypot or missing,
+invalid or short elapsed time returns 400 without sending or showing success.
+The per-IP rate limit still applies.
 
-    npx wrangler login                  # once, OAuth in the browser
-    npx wrangler secret put ATTIO_TOKEN # paste the Attio key; never in git
-    npx wrangler deploy
+- Rejected send or missing binding returns 503 and logs lead_delivery_failed.
+- No acceptance within eight seconds returns 503 and logs lead_delivery_timeout.
+  A late delivery may still arrive. Check for duplicates before following up.
+- The existing forms offer retry or direct email on failure. No automatic
+  resends, persistent queue, owner alerts or recoverable log copy exist.
+- Check the deployed revision, error codes, sender domain, verified
+  destination, NOTIFY binding, routing status, spam folder and quotas.
+  Never paste personal data into diagnostics. Obtain permission before a
+  synthetic test. Confirm actual inbox receipt before opening traffic.
+- If delivery remains unhealthy, hold activation or use the approved rollback
+  for the affected hostname. Preserve original mail routing and inbox history.
 
-Logs: `npx wrangler tail jqt-lead`.
+For a separately authorized original-site deployment use Wrangler from
+`worker/`. For byjqt.com follow `_migration/README.md` instead.
 
 Attribution: `script.js` keeps a first touch per browser for 30 days (UTM tags,
 landing page, referring host, time). A new UTM-tagged link starts a new touch.
-It is sent with the form and lands on the Deal. Tag every link we send out:
+It is sent with the form and appears in the notification email. Tag every link we send out:
 
 | Channel | Example |
 |---|---|

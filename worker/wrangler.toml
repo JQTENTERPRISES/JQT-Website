@@ -27,5 +27,3 @@ simple = { limit = 6, period = 60 }
 
 [observability]
 enabled = true
-
-# Secret, never committed:  npx wrangler secret put ATTIO_TOKEN
