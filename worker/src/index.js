@@ -5,10 +5,8 @@
 // submission, in this order:
 //
 //   1. validate (and quietly drop bots: honeypot, fill time, rate limit)
-//   2. answer the visitor at once, so the Rowan redirect is never held up
-//   3. after the response: write People / Companies / Deals in Attio, then
-//      email the lead to the inbox WHATEVER Attio did. If both fail, the
-//      submission is written to the Worker log as the copy of last resort.
+//   2. wait for Attio to save the full submission or email to accept it
+//   3. return a retryable failure when neither channel accepts it.
 //
 // Secrets: ATTIO_TOKEN only, set with `wrangler secret put`. Never in git.
 
@@ -64,7 +62,9 @@ export default {
     const v = validate(body);
     if (v.errors) return json(422, { ok: false, error: 'invalid', fields: v.errors });
 
-    ctx.waitUntil(handle(v.lead, env, req));
+    if (!await handle(v.lead, env, ctx)) {
+      return json(503, { ok: false, error: 'delivery' });
+    }
     return json(200, { ok: true });
   },
 };
@@ -108,17 +108,22 @@ function validate(b) {
 
 // ---------------------------------------------------------------- handling
 
-async function handle(lead, env, req) {
+async function handle(lead, env, ctx) {
   let crm;
   try { crm = await toAttio(lead, env); }
-  catch (e) { crm = { ok: false, error: String(e && e.message || e).slice(0, 400) }; console.error('attio failed', crm.error); }
-
-  try { await notify(lead, crm, env); }
-  catch (e) {
-    console.error('notify failed', String(e && e.message || e));
-    // The only copy left. Logged only when both Attio and email failed.
-    if (!crm.ok) console.error('LEAD NOT DELIVERED', JSON.stringify(lead));
+  catch {
+    console.error('lead_attio_failed');
+    crm = { ok: false };
   }
+
+  const email = notify(lead, crm, env).then(() => true, () => {
+    console.error(crm.ok ? 'lead_notification_failed' : 'lead_delivery_failed');
+    return false;
+  });
+  if (!crm.ok) return await email;
+  // The full note is already saved. Notification can finish after the response.
+  ctx.waitUntil(email);
+  return true;
 }
 
 // ---------------------------------------------------------------- Attio
@@ -229,11 +234,12 @@ async function toAttio(lead, env) {
     action = walk ? 'Created deal at Walkthrough' : 'Created deal';
   }
 
-  await api('POST', '/notes', {
+  const note = await api('POST', '/notes', {
     parent_object: 'deals', parent_record_id: deal.id.record_id,
     title: `${t.label} · ${lead.name}`, format: 'plaintext', content: noteBody(lead),
   });
 
+  if (!note?.id?.note_id) throw new Error('Unconfirmed note');
   if (known) action += ' (existing contact: name, role and rooms were not changed)';
   return { ok: true, action, url: deal.web_url || '' };
 }
@@ -271,7 +277,7 @@ async function notify(lead, crm, env) {
     `  source ${a.utm_source || '-'} / medium ${a.utm_medium || '-'} / campaign ${a.utm_campaign || '-'} / content ${a.utm_content || '-'}`,
     `  landing ${a.landing_page || '-'}, referrer ${a.referrer || 'direct'}, first seen ${a.first_seen || '-'}`,
     '',
-    crm.ok ? `Attio: ${crm.action}${crm.url ? `\n${crm.url}` : ''}` : `ATTIO FAILED, nothing was saved there: ${crm.error}`,
+    crm.ok ? `Attio: ${crm.action}${crm.url ? `\n${crm.url}` : ''}` : 'Attio did not confirm the full submission. Check for partial records before entering it.',
     '',
     'Reply to this email to answer them directly.',
   ].join('\n');
